@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>인터랙티브 레이저 굴절/전반사 시뮬레이션</title>
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.6.0/lib/p5.min.js"></script>
+  <style>
+    html,body { margin: 0; height: 100%; }
+    #controls { position: fixed; top: 8px; left: 8px; z-index: 20; background: rgba(255,255,255,0.9); padding: 8px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <div id="controls" style="margin-bottom:8px;">
+    <label>위 매질 굴절률: <input type="number" id="upperN" value="1.0" step="0.01"></label>
+    <label style="margin-left:12px">아래 매질 굴절률: <input type="number" id="lowerN" value="1.33" step="0.01"></label>
+  <!-- Max segments control removed; fixed segment limit used internally -->
+  <label style="margin-left:12px"><input type="checkbox" id="showNormals" checked> 법선 표시</label>
+  <label style="margin-left:12px">원 둘레 조작: <span id="circleModeIndicator">ON (클릭으로 토글)</span></label>
+  <label style="margin-left:6px">반지름: <input type="range" id="orbitRadius" min="20" max="400" value="160"></label>
+  <label style="margin-left:8px">입사각 (°): <input type="number" id="angleInput" value="0" step="1" style="width:64px"></label>
+    <button id="resetBtn" style="margin-left:12px">Reset source</button>
+  </div>
+
+<script>
+let laser;
+let boundaryY;
+let dragging = false;
+let showNormalsEl;
+let orbitRadiusEl, circleMode = true, circleModeIndicatorEl;
+let angleInputEl;
+let centerX, centerY;
+let controlsEl;
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  boundaryY = height / 2;
+
+  
+  laser = {
+    x: width / 2,
+    y: boundaryY - 100,
+    angle: -PI/4,
+    path: [],
+    segmentTypes: []
+  };
+
+  showNormalsEl = document.getElementById('showNormals');
+  orbitRadiusEl = document.getElementById('orbitRadius');
+  circleModeIndicatorEl = document.getElementById('circleModeIndicator');
+  angleInputEl = document.getElementById('angleInput');
+  angleInputEl.addEventListener('input', () => {
+    
+    if (!circleMode) {
+      let deg = parseFloat(angleInputEl.value) || 0;
+      
+      let actualDeg = (270 + deg) % 360;
+      let actual = radians(actualDeg);
+      let r = parseFloat(orbitRadiusEl.value);
+      laser.x = centerX + cos(actual) * r;
+      laser.y = centerY + sin(actual) * r;
+    }
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    laser.x = width/2; laser.y = boundaryY - 100;
+  });
+
+  controlsEl = document.getElementById('controls');
+
+  centerX = width/2;
+  centerY = boundaryY;
+}
+
+function windowResized() {
+  
+  boundaryY = height/2;
+  centerX = width/2;
+  centerY = boundaryY;
+}
+
+function draw() {
+  background(220);
+  
+  fill(180, 220, 255);
+  rect(0, 0, width, boundaryY);
+
+  fill(200, 200, 200);
+  stroke(0);
+  strokeWeight(2);
+  line(0, boundaryY, width, boundaryY);
+
+  // 마우스 위치 기준 레이저 각도 설정
+  // 원 모드: 마우스 각도에 따라 원 둘레에 포인터를 위치시키고 항상 중심을 향하도록 설정
+  if (circleMode) {
+    let radius = parseFloat(orbitRadiusEl.value);
+    // angle from center to mouse
+    let ang = atan2(mouseY - centerY, mouseX - centerX);
+    if (!dragging) {
+      laser.x = centerX + cos(ang) * radius;
+      laser.y = centerY + sin(ang) * radius;
+    }
+    // always point to center
+    laser.angle = atan2(centerY - laser.y, centerX - laser.x);
+  } else {
+    // 원 모드 OFF: 포인터는 자유 이동 가능(드래그 허용). 항상 중심을 바라보도록 설정
+    // if angle input provided, place pointer on circle at that angle
+    if (angleInputEl && !dragging) {
+      let deg = parseFloat(angleInputEl.value) || 0;
+      // mapping: user 0° = top of circle; positive = clockwise
+      let actualDeg = (270 + deg) % 360;
+      let actual = radians(actualDeg);
+      let r = parseFloat(orbitRadiusEl.value);
+      laser.x = centerX + cos(actual) * r;
+      laser.y = centerY + sin(actual) * r;
+    }
+    laser.angle = atan2(centerY - laser.y, centerX - laser.x);
+  }
+
+  // 레이저 경로 계산
+  laser.segmentTypes = [];
+  simulateLaser();
+
+  // 레이저 경로 그리기 (세그먼트별 색상)
+  strokeWeight(2);
+  noFill();
+  for (let i = 0; i < laser.path.length - 1; i++) {
+    let a = laser.path[i];
+    let b = laser.path[i+1];
+    let type = laser.segmentTypes[i] || 'ray';
+    if (type === 'incident') stroke(255, 60, 60);
+    else if (type === 'refract') stroke(60, 120, 255);
+    else if (type === 'reflect') stroke(60, 200, 120);
+    else stroke(255, 0, 0);
+    line(a.x, a.y, b.x, b.y);
+  }
+
+  // 충돌 지점 표시 및 법선 그리기
+  if (showNormalsEl && showNormalsEl.checked) {
+    stroke(80);
+    strokeWeight(1);
+    for (let i = 1; i < laser.path.length - 1; i++) {
+      let p = laser.path[i];
+      fill(0);
+      circle(p.x, p.y, 4);
+      // normals stored as part of segmentTypes extra data? we compute from surroundings roughly
+      // draw normal up/down depending on y relative to boundary
+      let Ndir = (p.y <= boundaryY) ? -1 : 1;
+      let nx = p.x;
+      let ny = p.y;
+      stroke(0);
+      line(nx, ny, nx, ny + Ndir * 30);
+    }
+  }
+
+  // 중심 표시 및 원 반지름 그림
+  noStroke();
+  fill(0);
+  circle(centerX, centerY, 6);
+  // indicate circle mode state near center
+  if (circleModeIndicatorEl) {
+    noStroke(); fill(0);
+    textSize(12);
+    textAlign(LEFT, CENTER);
+    text((circleMode ? '원 모드: ON' : '원 모드: OFF'), centerX + 10, centerY - 20);
+  }
+  if (orbitRadiusEl) {
+    noFill(); stroke(0, 100); strokeWeight(1);
+    let r = parseFloat(orbitRadiusEl.value);
+    circle(centerX, centerY, r*2);
+  }
+
+  // 우측 정보 패널: 현재 포인터의 입사/반사/투과 각도 계산 및 표시
+  // 현재 포인터의 입사·반사·투과 계산
+  let px = laser.x, py = laser.y;
+  let upperN = parseFloat(document.getElementById('upperN').value);
+  let lowerN = parseFloat(document.getElementById('lowerN').value);
+  // angle from center to pointer
+  let curAng = degrees(atan2(py - centerY, px - centerX));
+  if (curAng < 0) curAng += 360;
+  // incidence: ray from pointer to center
+  let Icur = createVector(centerX - px, centerY - py).normalize();
+  let fromAboveCur = py < boundaryY;
+  let in_nC = fromAboveCur ? upperN : lowerN;
+  let out_nC = fromAboveCur ? lowerN : upperN;
+  let Ncur = fromAboveCur ? createVector(0, -1) : createVector(0, 1);
+  let cosiC = -Ncur.dot(Icur);
+  cosiC = max(-1, min(1, cosiC));
+  let theta_iC = degrees(acos(cosiC));
+  // transmitted
+  let etaC = in_nC / out_nC;
+  let sin_iC = sin(radians(theta_iC));
+  let transText = '';
+  if (in_nC > out_nC && etaC * sin_iC > 1) {
+    transText = '전반사 (TIR)';
+  } else {
+    let sin_tC = etaC * sin_iC;
+    sin_tC = max(-1, min(1, sin_tC));
+    let theta_tC = degrees(asin(sin_tC));
+    transText = nf(theta_tC, 0, 1) + '°';
+  }
+
+  // draw panel
+  let panelW = 220;
+  let panelX = width - panelW - 10;
+  let panelY = 10;
+  noStroke(); fill(250); rect(panelX, panelY, panelW, 110, 6);
+  stroke(0,80); noFill(); strokeWeight(1); rect(panelX, panelY, panelW, 110, 6);
+  noStroke(); fill(0); textSize(14); textAlign(LEFT, TOP);
+  let lineY = panelY + 8;
+  text('각도 정보', panelX + 10, lineY);
+  textSize(12);
+  lineY += 24;
+  text('원주 각도 (θ): ' + nf(curAng, 0, 1) + '°', panelX + 10, lineY);
+  lineY += 20;
+  text('입사각: ' + nf(theta_iC, 0, 1) + '°', panelX + 10, lineY);
+  lineY += 18;
+  text('반사각: ' + nf(theta_iC, 0, 1) + '°', panelX + 10, lineY);
+  lineY += 18;
+  text('굴절각: ' + transText, panelX + 10, lineY);
+}
+
+function simulateLaser() {
+  let upperN = parseFloat(document.getElementById('upperN').value);
+  let lowerN = parseFloat(document.getElementById('lowerN').value);
+
+  laser.path = [];
+  laser.segmentTypes = [];
+  let pos = createVector(laser.x, laser.y);
+  let dir = createVector(cos(laser.angle), sin(laser.angle));
+  const maxSegments = 20;
+
+  function minPositive(arr) {
+    let f = arr.filter(v => v > 0);
+    return f.length ? Math.min(...f) : null;
+  }
+
+  
+  let nextType = 'incident';
+
+  for (let seg = 0; seg < maxSegments; seg++) {
+    
+    laser.path.push({x: pos.x, y: pos.y});
+
+    
+    if (abs(dir.y) < 1e-8) {
+      let tEdge = dir.x > 0 ? (width - pos.x) / dir.x : -pos.x / dir.x;
+      let end = p5.Vector.add(pos, p5.Vector.mult(dir, tEdge));
+      laser.path.push({x: end.x, y: end.y});
+      laser.segmentTypes.push(nextType);
+      break;
+    }
+
+    // 수평 경계(y = boundaryY)와의 교차 계산
+    let t = (boundaryY - pos.y) / dir.y;
+    if (t <= 0) {
+      
+      let tCandidates = [];
+      if (dir.x > 1e-8) tCandidates.push((width - pos.x) / dir.x);
+      if (dir.x < -1e-8) tCandidates.push(-pos.x / dir.x);
+      if (dir.y > 1e-8) tCandidates.push((height - pos.y) / dir.y);
+      if (dir.y < -1e-8) tCandidates.push(-pos.y / dir.y);
+      let tEdge = minPositive(tCandidates);
+      if (tEdge === null) break;
+      let end = p5.Vector.add(pos, p5.Vector.mult(dir, tEdge));
+      laser.path.push({x: end.x, y: end.y});
+      laser.segmentTypes.push(nextType);
+      break;
+    }
+
+    
+    let hit = p5.Vector.add(pos, p5.Vector.mult(dir, t));
+    laser.path.push({x: hit.x, y: hit.y});
+    laser.segmentTypes.push(nextType);
+
+    
+    let fromAbove = pos.y < boundaryY;
+    let in_n = fromAbove ? upperN : lowerN;
+    let out_n = fromAbove ? lowerN : upperN;
+    let N = fromAbove ? createVector(0, -1) : createVector(0, 1);
+
+    
+    let eta = in_n / out_n;
+    let cosi = -N.dot(dir);
+    cosi = max(-1, min(1, cosi));
+    let k = 1 - eta * eta * (1 - cosi * cosi);
+
+    if (k < 0) {
+      
+      let R = p5.Vector.sub(dir, p5.Vector.mult(N, 2 * dir.dot(N)));
+      pos = hit.copy();
+      dir = R.copy();
+      pos.add(p5.Vector.mult(dir, 1e-4));
+      nextType = 'reflect';
+      continue;
+    } else {
+      
+      let T = p5.Vector.add(
+        p5.Vector.mult(dir, eta),
+        p5.Vector.mult(N, (eta * cosi - sqrt(k)))
+      );
+      pos = hit.copy();
+      dir = T.copy();
+      pos.add(p5.Vector.mult(dir, 1e-4));
+      nextType = 'refract';
+      continue;
+    }
+  }
+
+  
+  let last = laser.path[laser.path.length - 1];
+  if (last) {
+    let pLast = createVector(last.x, last.y);
+    let tCandidates = [];
+    if (dir.x > 1e-8) tCandidates.push((width - pLast.x) / dir.x);
+    if (dir.x < -1e-8) tCandidates.push(-pLast.x / dir.x);
+    if (dir.y > 1e-8) tCandidates.push((height - pLast.y) / dir.y);
+    if (dir.y < -1e-8) tCandidates.push(-pLast.y / dir.y);
+    let tEdge = minPositive(tCandidates);
+    if (tEdge !== null) {
+      let end = p5.Vector.add(pLast, p5.Vector.mult(dir, tEdge));
+      laser.path.push({x: end.x, y: end.y});
+      laser.segmentTypes.push(nextType);
+    }
+  }
+}
+
+function mousePressed() {
+  // ignore clicks inside the controls panel
+  if (controlsEl) {
+    let r = controlsEl.getBoundingClientRect();
+    if (mouseX >= r.left && mouseX <= r.right && mouseY >= r.top && mouseY <= r.bottom) {
+      return;
+    }
+  }
+
+  // clicking the laser pointer starts dragging (no toggle)
+  if (dist(mouseX, mouseY, laser.x, laser.y) < 12) {
+    dragging = true;
+    return;
+  }
+
+  // any other click toggles circle mode
+  // if toggling from ON -> OFF, update angle input with the current pointer angle
+    if (circleMode) {
+    let px = laser.x, py = laser.y;
+    let actualDeg = degrees(atan2(py - centerY, px - centerX));
+    if (actualDeg < 0) actualDeg += 360;
+    // inverse of actualDeg = 270 + userDeg -> userDeg = actualDeg - 270 (mod 360)
+    let userDeg = ((actualDeg - 270) % 360 + 360) % 360;
+    if (angleInputEl) {
+      angleInputEl.value = Math.round(userDeg * 10) / 10;
+    }
+  }
+
+  circleMode = !circleMode;
+  if (circleModeIndicatorEl) circleModeIndicatorEl.textContent = circleMode ? 'ON (클릭으로 토글)' : 'OFF (클릭으로 토글)';
+
+  // if just turned off, apply the angle input immediately to fix pointer
+  if (!circleMode && angleInputEl) {
+    let deg = parseFloat(angleInputEl.value) || 0;
+    let actualDeg = (270 + deg) % 360;
+    let actual = radians(actualDeg);
+    let r = parseFloat(orbitRadiusEl.value);
+    laser.x = centerX + cos(actual) * r;
+    laser.y = centerY + sin(actual) * r;
+  }
+}
+
+function mouseDragged() {
+  if (dragging) {
+    if (circleMode) {
+      // 드래그 중일 때 포인터를 원 둘레에 고정
+      let radius = parseFloat(orbitRadiusEl.value);
+      let ang = atan2(mouseY - centerY, mouseX - centerX);
+      laser.x = centerX + cos(ang) * radius;
+      laser.y = centerY + sin(ang) * radius;
+      // 항상 중심을 향하도록 각도를 고정
+      laser.angle = atan2(centerY - laser.y, centerX - laser.x);
+    } else {
+      // 자유롭게 드래그하여 위치 이동
+      laser.x = constrain(mouseX, 0, width);
+      laser.y = constrain(mouseY, 0, height);
+    }
+  }
+}
+
+function mouseReleased() {
+  dragging = false;
+}
+</script>
+</body>
+</html>
